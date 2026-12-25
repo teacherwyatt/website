@@ -1,7 +1,7 @@
 // Cloudflare Pages Function: gate /admin/* behind an HMAC session cookie.
 //
 // The cookie is minted by functions/oauth/[[path]].js at /oauth/callback
-// after GitHub OAuth + allowlist check. This middleware verifies the cookie
+// after GitHub sign-in + allowlist check. This middleware verifies the cookie
 // on every /admin/* request and bounces unauthenticated users into the flow.
 //
 // Required Pages environment variable (set by scripts/setup-secrets):
@@ -38,7 +38,7 @@ export async function onRequest(context) {
     return newResponse;
   }
 
-  // Unauthenticated: bounce to OAuth start, asking it to return us here.
+  // Unauthenticated: bounce to the sign-in start, asking it to return us here.
   const returnTo = url.pathname + url.search;
   const redirect = `/oauth/auth?return=${encodeURIComponent(returnTo)}`;
   return new Response(null, {

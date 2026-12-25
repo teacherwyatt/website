@@ -61,15 +61,38 @@ find/replace `teacherwyatt.pages.dev` in `site/config.toml`,
 `site/static/admin/config.yml`, `site/static/{robots.txt,humans.txt}`,
 and `.github/workflows/deploy.yml`.
 
-## 5. GitHub OAuth App (for the CMS login)
+## 5. GitHub App (for the CMS login)
 
-1. github.com → Settings → Developer settings → **OAuth Apps** → New.
-2. Homepage: `https://teacherwyatt.pages.dev`
-   Authorization callback URL: `https://teacherwyatt.pages.dev/oauth/callback`
-3. Copy the **Client ID** and generate a **Client Secret** into `.env`
-   (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`). Add Kristin's GitHub login to
-   `ALLOWED_GITHUB_USERS` once she has one. She also needs write access to
-   the repo, since the CMS commits as the signed-in user.
+Sveltia CMS signs in through a **GitHub App** with one permission,
+*Contents: read & write*, installed on this repository only. Its user tokens
+expire after 8 hours. (An OAuth App can only write to a private repo with the
+`repo` scope: full control of every private repo the signed-in user can
+reach, organizations included.)
+
+The app is private, so it must belong to the account that owns the repo
+(`teacherwyatt`). Sign in to github.com as that account first, then:
+
+```bash
+scripts/setup-github-app
+direnv reload            # load the new values from .env
+```
+
+It opens GitHub's "Create GitHub App" page with everything filled in
+(callback `https://teacherwyatt.pages.dev/oauth/callback`, no webhook,
+Contents read & write). Click **Create GitHub App**, renaming it if the name
+is taken (`--name` sets it up front). The script saves `GITHUB_CLIENT_ID` and
+`GITHUB_CLIENT_SECRET` in `.env` and opens the install page: choose **Only
+select repositories** → `website`, then **Install**. It reads the URL from
+`site/config.toml` and the repo from `site/static/admin/config.yml`.
+
+Add Kristin's GitHub login to `ALLOWED_GITHUB_USERS` once she has one. She
+also needs write access to the repo, since the CMS commits as the signed-in
+user.
+
+**Moving from the old OAuth App**: after step 6 and a deploy, check that
+signing in works, then retire the OAuth App: github.com → Settings →
+Applications → Authorized OAuth Apps → revoke it, then Developer settings →
+OAuth Apps → delete it.
 
 ## 6. Pages environment variables
 
@@ -144,8 +167,9 @@ plus `functions/` to Cloudflare Pages.
 2. Pages project → Custom domains → add it (e.g. `www.teacherwyatt.com` and
    `teacherwyatt.com`).
 3. Replace `https://teacherwyatt.pages.dev` with the new URL in the files
-   listed in step 4, and update the OAuth App's homepage + callback URL
-   (an OAuth App has only one callback URL).
+   listed in step 4, and in the GitHub App's settings (github.com →
+   Settings → Developer settings → GitHub Apps → Edit) update the homepage
+   URL and add `https://www.<domain>/oauth/callback` as a callback URL.
 4. Widen the API token with the extra scopes listed in `.env.example`, set
    `CLOUDFLARE_ZONE_ID`, then run `scripts/setup-apex-redirect` (apex → www).
    Check the hostnames hard-coded in that script first. The Access lock from

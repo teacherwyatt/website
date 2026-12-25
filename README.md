@@ -9,7 +9,7 @@ Galicia, Spain.
 - **Site**: [Zola](https://www.getzola.org/) static site generator (`site/`), multilingual (EN default, ES under `/es/`)
 - **CMS**: [Sveltia CMS](https://github.com/sveltia/sveltia-cms) at `/admin` — so Kristin can edit both languages herself
 - **Hosting**: Cloudflare Pages (https://teacherwyatt.pages.dev)
-- **CMS auth**: Pages Functions (`functions/`) — GitHub OAuth proxy + `/admin` gate
+- **CMS auth**: Pages Functions (`functions/`) — GitHub App sign-in + `/admin` gate
 
 ## Multilingual
 

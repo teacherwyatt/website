@@ -1,18 +1,23 @@
 /**
  * Cloudflare Pages Function: GitHub OAuth proxy for Sveltia CMS
  *
- * Handles the GitHub OAuth dance for Sveltia CMS and issues an HMAC-signed
+ * Handles the GitHub sign-in for Sveltia CMS and issues an HMAC-signed
  * `admin_session` cookie that gates /admin/* via a Pages Function middleware.
+ *
+ * Signs in through a GitHub App (scripts/setup-github-app), not an OAuth App:
+ * its user tokens can only read and write this repository's contents, and
+ * expire after 8 hours. An OAuth App would need the `repo` scope, which
+ * covers every private repository the user can reach.
  *
  * Runs on the same host as the site (pages.dev or a custom domain), so the
  * host-only cookie it sets is visible to functions/admin/_middleware.js.
  *
  * Routes (this file's [[path]] name matches /oauth/*):
- *   GET  /oauth/auth      - starts GitHub OAuth
+ *   GET  /oauth/auth      - starts the GitHub sign-in
  *   GET  /oauth/callback  - GitHub redirects here
  *
  * Required Pages environment variables (set by scripts/setup-secrets):
- *   GITHUB_CLIENT_ID
+ *   GITHUB_CLIENT_ID     - the GitHub App's (scripts/setup-github-app)
  *   GITHUB_CLIENT_SECRET
  *   SESSION_SECRET       - random 32+ byte hex, used to HMAC session cookies
  *   ALLOWED_GITHUB_USERS - comma-separated GitHub logins allowed to sign in
@@ -33,7 +38,13 @@ export async function onRequest({ request, env }) {
   }
 
   if (url.pathname === "/oauth/callback") {
-    return handleCallback(url, env);
+    try {
+      return await handleCallback(url, env);
+    } catch (err) {
+      // Without this, any failure shows up as Cloudflare's bare error page.
+      console.error("callback failed:", err);
+      return postMessageResponse("error", `Sign-in failed: ${err.message}`, "", null, "/admin/", url.origin);
+    }
   }
 
   return new Response("Not found", { status: 404 });
@@ -47,9 +58,10 @@ async function handleAuth(url, env) {
   const stateSig = await hmacHex(env.SESSION_SECRET, statePayload);
   const state = `${statePayload}|${stateSig}`;
 
+  // No scope: a GitHub App's user token gets exactly the app's permissions
+  // (Contents read/write on the repos it's installed on), not a scope.
   const params = new URLSearchParams({
     client_id: env.GITHUB_CLIENT_ID,
-    scope: "repo,read:user",
     state,
   });
   return Response.redirect(`${GITHUB_AUTH_URL}?${params}`, 302);
@@ -73,7 +85,7 @@ async function handleCallback(url, env) {
   }
   const returnTo = sanitizeReturnPath(rawReturn);
 
-  const tokenRes = await fetch(GITHUB_TOKEN_URL, {
+  const tokenRes = await fetchGitHub(GITHUB_TOKEN_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -86,14 +98,14 @@ async function handleCallback(url, env) {
     }),
   });
 
-  const data = await tokenRes.json();
+  const data = await readJson(tokenRes, "GitHub token exchange");
 
   if (data.error || !data.access_token) {
     return postMessageResponse("error", data.error_description ?? data.error ?? "token_exchange_failed", "", null, "/admin/", url.origin);
   }
 
   // Identify the user and check the allowlist before issuing a session.
-  const userRes = await fetch(GITHUB_USER_URL, {
+  const userRes = await fetchGitHub(GITHUB_USER_URL, {
     headers: {
       Authorization: `token ${data.access_token}`,
       "User-Agent": "teacherwyatt-oauth",
@@ -103,7 +115,7 @@ async function handleCallback(url, env) {
   if (!userRes.ok) {
     return postMessageResponse("error", "user_lookup_failed", "", null, "/admin/", url.origin);
   }
-  const user = await userRes.json();
+  const user = await readJson(userRes, "GitHub user lookup");
 
   const allowed = (env.ALLOWED_GITHUB_USERS || "")
     .split(",")
@@ -126,6 +138,38 @@ async function handleCallback(url, env) {
   return postMessageResponse("success", data.access_token, "github", cookie, returnTo, url.origin);
 }
 
+// Fetching github.com from Cloudflare sometimes fails with "error code: 522"
+// (connection timed out) or hangs. Retry those; a retried token exchange
+// whose first attempt did reach GitHub just fails with
+// "bad_verification_code", which is reported like any other error.
+const GITHUB_ATTEMPTS = 3;
+const GITHUB_TIMEOUT_MS = 10_000;
+
+async function fetchGitHub(url, init) {
+  let lastError;
+  for (let attempt = 1; attempt <= GITHUB_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) });
+      if (res.status < 500) return res;
+      lastError = new Error(`${new URL(url).host} answered HTTP ${res.status}`);
+    } catch (err) {
+      lastError = new Error(`${new URL(url).host} unreachable (${err.name}: ${err.message})`);
+    }
+    console.warn(`attempt ${attempt}/${GITHUB_ATTEMPTS}: ${lastError.message}`);
+    if (attempt < GITHUB_ATTEMPTS) await new Promise((r) => setTimeout(r, 500 * attempt));
+  }
+  throw lastError;
+}
+
+async function readJson(res, what) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${what} returned HTTP ${res.status}, not JSON: ${text.slice(0, 100).trim()}`);
+  }
+}
+
 function postMessageResponse(status, token, provider = "", cookie = null, returnTo = "/admin/", targetOrigin = "/") {
   const content =
     status === "success"
@@ -135,22 +179,33 @@ function postMessageResponse(status, token, provider = "", cookie = null, return
   const headers = { "Content-Type": "text/html" };
   if (cookie) headers["Set-Cookie"] = cookie;
 
-  // After postMessage, Sveltia closes the popup itself. If the user opened
-  // /admin/ directly (no popup opener), fall back to navigating there so the
-  // initial login-redirect flow from the middleware completes.
-  const body = `<!DOCTYPE html><html><body><script>
+  // On success, Sveltia closes the popup itself after the postMessage. If the
+  // user opened /admin/ directly (no popup opener), navigate there so the
+  // initial login-redirect flow from the middleware completes. On error, stay
+  // on this page and show the reason: going back to /admin/ would only start
+  // another sign-in.
+  const message = status === "success" ? "Signed in." : token;
+  const body = `<!DOCTYPE html><html><body><p id="msg"></p><script>
     (function () {
-      var msg = ${JSON.stringify(content)};
+      var msg = ${jsString(content)};
+      var success = ${jsString(status === "success")};
+      document.getElementById("msg").textContent = ${jsString(message)};
       if (window.opener) {
-        window.opener.postMessage(msg, ${JSON.stringify(targetOrigin)});
-        window.close();
-      } else {
-        window.location.replace(${JSON.stringify(returnTo)});
+        window.opener.postMessage(msg, ${jsString(targetOrigin)});
+        if (success) window.close();
+      } else if (success) {
+        window.location.replace(${jsString(returnTo)});
       }
     })();
   <\/script></body></html>`;
 
   return new Response(body, { headers });
+}
+
+// A JSON string literal that is safe inside <script>: GitHub's error text
+// could contain "</script>".
+function jsString(value) {
+  return JSON.stringify(value).replace(/</g, "\\u003c");
 }
 
 function sanitizeReturnPath(path) {

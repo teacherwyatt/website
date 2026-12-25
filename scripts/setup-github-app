@@ -1,0 +1,264 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Create the GitHub App that Sveltia CMS signs in with, and save its client
+ID and secret in .env (scripts/setup-secrets then gives them to Pages).
+
+    scripts/setup-github-app [--name NAME] [--force]
+
+A GitHub App, unlike an OAuth App, can be limited to one repository and one
+permission: Contents read & write on the site's repository, nothing else.
+Its user tokens expire after 8 hours.
+
+The site's URL comes from site/config.toml (base_url) and the repository from
+site/static/admin/config.yml (backend.repo). The app is private, so it must
+belong to the account that owns the repository: sign in to github.com as that
+account first.
+
+GitHub has no API to create an app, so this uses its manifest flow: your
+browser opens GitHub's "Create GitHub App" page with everything filled in;
+you click Create (renaming the app if GitHub says the name is taken). GitHub
+sends the browser back to this script, which fetches the credentials. Then
+the install page opens: choose "Only select repositories" -> the repository.
+
+Next: direnv reload && scripts/setup-secrets, push to deploy, then delete the
+old OAuth App (SETUP.md).
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TIMEOUT_SECONDS = 15 * 60
+USER_AGENT = "setup-github-app"
+
+
+def die(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def config_value(path: Path, pattern: str, what: str) -> str:
+    match = re.search(pattern, path.read_text(), re.MULTILINE)
+    if not match:
+        die(f"can't find {what} in {path.relative_to(ROOT)}")
+    return match.group(1).strip().strip("'\"")
+
+
+def site_url() -> str:
+    return config_value(ROOT / "site/config.toml", r"^base_url\s*=\s*(\S+)", "base_url").rstrip("/")
+
+
+def site_repo() -> str:
+    repo = config_value(ROOT / "site/static/admin/config.yml", r"^\s+repo:\s*(\S+)", "backend.repo")
+    if repo.count("/") != 1:
+        die(f"backend.repo in site/static/admin/config.yml isn't owner/name: {repo}")
+    return repo
+
+
+def github_get(path: str) -> dict:
+    req = urllib.request.Request(
+        f"https://api.github.com/{path}",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        die(f"GitHub answered HTTP {e.code} for /{path}: {e.read().decode(errors='replace')[:300]}")
+    raise AssertionError("unreachable")
+
+
+def env_path() -> Path:
+    link = ROOT / ".env"
+    if not link.exists():
+        die(".env not found. Make it with: cp .env.example .env")
+    # If .env is a link, edit the file it points to.
+    return link.resolve()
+
+
+def read_setting(path: Path, name: str) -> str:
+    value = ""
+    for line in path.read_text().splitlines():
+        if line.startswith(f"{name}="):
+            value = line.split("=", 1)[1].strip().strip("'\"")
+    return value
+
+
+def write_settings(path: Path, values: dict[str, str]) -> None:
+    """Replace NAME= lines (or append them), keeping mode 600, atomically."""
+    lines = path.read_text().splitlines()
+    for name, value in values.items():
+        for i, line in enumerate(lines):
+            if line.startswith(f"{name}="):
+                lines[i] = f"{name}={value}"
+                break
+        else:
+            lines.append(f"{name}={value}")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".env.")
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def manifest(name: str, site: str, redirect_url: str) -> dict:
+    # https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest
+    host = urllib.parse.urlsplit(site).netloc
+    return {
+        "name": name,
+        "description": f"Sign-in for the Sveltia CMS at {host}/admin: edits the site's repository.",
+        "url": site,
+        "redirect_url": redirect_url,
+        "callback_urls": [f"{site}/oauth/callback"],
+        "public": False,
+        "hook_attributes": {"url": site, "active": False},
+        "default_permissions": {"contents": "write", "metadata": "read"},
+        "default_events": [],
+        "request_oauth_on_install": False,
+    }
+
+
+def convert(code: str) -> dict:
+    req = urllib.request.Request(
+        f"https://api.github.com/app-manifests/{urllib.parse.quote(code)}/conversions",
+        method="POST",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        die(f"GitHub refused the conversion (HTTP {e.code}): {e.read().decode(errors='replace')[:300]}")
+    raise AssertionError("unreachable")
+
+
+def run_flow(name: str, site: str, new_app_url: str) -> dict:
+    state = secrets.token_urlsafe(24)
+    result: dict = {}
+    done = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args) -> None:
+            pass
+
+        def page(self, status: int, body: str) -> None:
+            data = f"<!doctype html><meta charset=utf-8><title>setup-github-app</title><body style='font-family:system-ui;margin:3em'>{body}".encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            url = urllib.parse.urlsplit(self.path)
+            query = urllib.parse.parse_qs(url.query)
+            if url.path == "/":
+                # A form that posts the manifest to GitHub as soon as it loads.
+                action = new_app_url + "?" + urllib.parse.urlencode({"state": state})
+                value = html.escape(json.dumps(manifest(name, site, redirect_url)), quote=True)
+                self.page(200, f"""<p>Opening GitHub...</p>
+<form id=f method=post action="{html.escape(action, quote=True)}">
+<input type=hidden name=manifest value="{value}"><noscript><button>Continue to GitHub</button></noscript></form>
+<script>document.getElementById('f').submit()</script>""")
+            elif url.path == "/created":
+                if query.get("state", [""])[0] != state:
+                    self.page(400, "<p>Wrong state; ignored.</p>")
+                    return
+                code = query.get("code", [""])[0]
+                if not code:
+                    self.page(400, "<p>No code from GitHub.</p>")
+                    return
+                result.update(convert(code))
+                self.page(200, "<p>✅ App created. Back in the terminal; you can close this tab.</p>")
+                done.set()
+            else:
+                self.page(404, "<p>Not found.</p>")
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    redirect_url = f"http://127.0.0.1:{port}/created"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    start = f"http://127.0.0.1:{port}/"
+    print("Opening GitHub's \"Create GitHub App\" page, filled in. Check it and click")
+    print("\"Create GitHub App\" (rename it there if GitHub says the name is taken).")
+    print(f"If no browser opens: {start}")
+    webbrowser.open(start)
+    if not done.wait(TIMEOUT_SECONDS):
+        server.shutdown()
+        die("timed out waiting for GitHub")
+    server.shutdown()
+    return result
+
+
+def main() -> None:
+    site = site_url()
+    repo = site_repo()
+    owner, repo_name = repo.split("/")
+    default_name = urllib.parse.urlsplit(site).netloc.split(".")[0] + "-cms"
+
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--name", default=default_name, help=f"the app's name, unique on GitHub (default {default_name})")
+    parser.add_argument("--force", action="store_true", help="make a new app even if .env has one")
+    args = parser.parse_args()
+
+    path = env_path()
+    current = read_setting(path, "GITHUB_CLIENT_ID")
+    # GitHub App client IDs start with "Iv"; OAuth Apps' with "Ov".
+    if current.startswith("Iv") and not args.force:
+        print(f"GITHUB_CLIENT_ID in .env is already a GitHub App's ({current}).")
+        print("Nothing to do. To make a new app anyway: scripts/setup-github-app --force")
+        return
+
+    # A private app can only be installed on the account that owns it.
+    if github_get(f"users/{urllib.parse.quote(owner)}").get("type") == "Organization":
+        new_app_url = f"https://github.com/organizations/{owner}/settings/apps/new"
+    else:
+        new_app_url = "https://github.com/settings/apps/new"
+        print(f"The app must belong to {owner}, who owns {repo}. Sign in to github.com")
+        print(f"as {owner} in your browser before going on.")
+        input("Press Enter when ready... ")
+
+    app = run_flow(args.name, site, new_app_url)
+    for key in ("client_id", "client_secret", "slug", "html_url", "owner"):
+        if not app.get(key):
+            die(f"GitHub's answer has no {key}")
+    write_settings(path, {"GITHUB_CLIENT_ID": app["client_id"], "GITHUB_CLIENT_SECRET": app["client_secret"]})
+    # The app's private key (pem) isn't needed to sign users in; it's dropped,
+    # and can be generated again on the app's page if ever needed.
+    print(f"\nCreated {app['html_url']}")
+    print(f"Saved GITHUB_CLIENT_ID ({app['client_id']}) and GITHUB_CLIENT_SECRET in .env.")
+
+    app_owner = app["owner"].get("login", "")
+    if app_owner.lower() != owner.lower():
+        print(f"\nwarning: the app belongs to {app_owner}, not {owner}, so it can't be installed")
+        print(f"on {repo}. Delete it ({app['html_url']}), sign in to github.com as {owner},")
+        print("and run: scripts/setup-github-app --force")
+        sys.exit(1)
+
+    install = f"https://github.com/apps/{app['slug']}/installations/new"
+    print(f"\nNow install it: choose \"Only select repositories\" -> {repo_name}, then Install.")
+    print(f"If no browser opens: {install}")
+    webbrowser.open(install)
+    print("\nThen:\n\ndirenv reload && scripts/setup-secrets\n")
+    print("push to deploy, and delete the old OAuth App (SETUP.md, \"GitHub App\").")
+
+
+if __name__ == "__main__":
+    main()
