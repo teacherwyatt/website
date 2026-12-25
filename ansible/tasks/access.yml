@@ -1,0 +1,104 @@
+# Cloudflare Access application covering the raw Pages hostnames, with an allow
+# policy (access_policy_name) for exactly access_allowed_emails.
+
+- name: Desired Access application
+  ansible.builtin.set_fact:
+    up_access_app:
+      name: "{{ access_app_name }}"
+      type: self_hosted
+      domain: "{{ access_domains[0] }}"
+      self_hosted_domains: "{{ access_domains }}"
+      session_duration: 24h
+      app_launcher_visible: false
+
+- name: Look up Access applications
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/access/apps"
+  check_mode: false
+  register: up_access_apps
+
+# Cloudflare won't let two apps claim the same domain: adopt the first app
+# that covers any of ours.
+- name: Find an application covering the pages.dev domains
+  ansible.builtin.set_fact:
+    up_access_current: "{{ item }}"
+  when:
+    - up_access_current is not defined
+    - (([item.domain | default('')] + (item.self_hosted_domains | default([]))) | intersect(access_domains)) | length > 0
+  loop: "{{ up_access_apps.json.result }}"
+  loop_control: { label: "{{ item.name | default(item.id) }}" }
+
+- name: Create the Access application
+  when: up_access_current is not defined
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/access/apps"
+    method: POST
+    body: "{{ up_access_app }}"
+  changed_when: true
+  register: up_access_created
+
+- name: Update the Access application
+  when:
+    - up_access_current is defined
+    - >-
+      up_access_current.name != up_access_app.name
+      or up_access_current.domain != up_access_app.domain
+      or (up_access_current.self_hosted_domains | default([]) | sort) != (access_domains | sort)
+      or up_access_current.session_duration | default('') != up_access_app.session_duration
+      or up_access_current.app_launcher_visible | default(true) != up_access_app.app_launcher_visible
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/access/apps/{{ up_access_current.id }}"
+    method: PUT
+    body: "{{ up_access_app }}"
+  changed_when: true
+
+- name: Remember the application id
+  ansible.builtin.set_fact:
+    up_access_app_id: >-
+      {{ up_access_current.id if up_access_current is defined
+         else up_access_created.json.result.id | default('') }}
+
+# In check mode a new app has no id yet; there are no policies to check.
+- name: Look up the application's policies
+  when: up_access_app_id != ''
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/access/apps/{{ up_access_app_id }}/policies"
+  check_mode: false
+  register: up_access_policies
+
+# Other policies on the app are left alone (Pages makes "Allow Members -
+# Cloudflare Pages" when Access is turned on in its dashboard).
+- name: Our allow policy
+  when: up_access_app_id != ''
+  vars:
+    up_policies: "{{ up_access_policies.json.result | default([]) }}"
+  ansible.builtin.set_fact:
+    up_access_policy: "{{ up_policies | selectattr('name', 'equalto', access_policy_name) | first | default({}) }}"
+    up_access_precedence: "{{ (up_policies | map(attribute='precedence', default=0) | max | default(0)) + 1 }}"
+
+- name: Policy rule for each allowed email
+  ansible.builtin.set_fact:
+    up_access_include: "{{ up_access_include | default([]) + [{'email': {'email': item}}] }}"
+  loop: "{{ access_allowed_emails }}"
+
+- name: Allow exactly {{ access_allowed_emails | join(', ') }}
+  when:
+    - up_access_app_id != ''
+    - >-
+      not up_access_policy
+      or up_access_policy.decision != 'allow'
+      or (up_access_policy.include | default([]) | selectattr('email', 'defined')
+          | map(attribute='email.email') | sort) != (access_allowed_emails | sort)
+      or up_access_policy.include | default([]) | rejectattr('email', 'defined') | list | length > 0
+  ansible.builtin.uri:
+    url: >-
+      {{ cf_api }}/accounts/{{ cf_account }}/access/apps/{{ up_access_app_id }}/policies{{
+         ('/' ~ up_access_policy.id) if up_access_policy else '' }}
+    method: "{{ 'PUT' if up_access_policy else 'POST' }}"
+    body:
+      name: "{{ access_policy_name }}"
+      decision: allow
+      # Precedences must be unique.
+      precedence: "{{ up_access_policy.precedence | default(up_access_precedence | int) }}"
+      include: "{{ up_access_include }}"
+  changed_when: true

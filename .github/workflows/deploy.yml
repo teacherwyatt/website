@@ -3,6 +3,9 @@ name: Deploy
 on:
   push:
     branches: [main]
+  # Redeploy without a change, e.g. after scripts/up sets environment
+  # variables on the Pages project: Pages reads them only at deployment.
+  workflow_dispatch:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true

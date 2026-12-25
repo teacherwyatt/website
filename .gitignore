@@ -1,7 +1,6 @@
-# environment variables
-.env
-.env.*
-!.env.example
+# Local settings (scripts/setup links .env into .git/secrets_/)
+.env*
+!.envrc
 
 # macOS-specific files
 .DS_Store
@@ -25,6 +24,11 @@ worker/node_modules/
 
 # Playwright scrape deps (installed on first run)
 scripts/scrape/node_modules/
+
+# Python environment (uv) for Ansible
+.venv/
+__pycache__/
+*.retry
 
 # Zola resize_image() output — regenerated on every build
 site/static/processed_images/

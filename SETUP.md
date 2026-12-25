@@ -12,8 +12,9 @@ rather than to Patrick's personal account.
 ## 0. Prerequisites
 
 - A GitHub repo with this code pushed to `main`.
-- Tools: `scripts/setup` installs `zola`, `jq`, `htmltest`, `wrangler`, etc.
-  Also `gh` (`brew install gh`, then `gh auth login`).
+- Tools: `scripts/setup` installs `zola`, `jq`, `htmltest`, `wrangler`, `uv`
+  (and through it Ansible, for `scripts/up`), etc. Also `gh`
+  (`brew install gh`, then `gh auth login`).
 
 ## 1. Shared admin email
 
@@ -38,30 +39,29 @@ Cloudflare account.
    API Tokens → Create Token) so it keeps working if Patrick's membership
    is removed. If that page isn't available, use My Profile → API Tokens
    while signed in as the shared Gmail user. Either way:
-   - Custom token, permission **Account → Cloudflare Pages → Edit**
+   - Custom token, permissions **Account → Cloudflare Pages → Edit** and,
+     under **Cloudflare One / Zero Trust**, **Edit** on the row named
+     **Access** (older dashboards: "Access: Apps and Policies"; needs Zero
+     Trust enabled, step 5)
    - Account resources: include only this account
    - Put it in `.env` as `CLOUDFLARE_API_TOKEN`.
 
-## 3. Environment variables
+## 3. Local setup and `.env`
 
 ```bash
-cp .env.example .env    # then fill in values
-direnv allow            # .envrc sources .env
+scripts/setup
+direnv allow            # .envrc loads .env
 ```
 
-## 4. Create the Pages project
+Besides the tools, `scripts/setup` makes `.env`: a link to
+`.git/secrets_/.env`, which `git clean` can't delete and every worktree
+shares. It starts as a copy of `example.env` (an existing plain `.env` is
+moved there instead); settings added to `example.env` later are appended on
+the next run. It also generates `SESSION_SECRET`. Fill in the rest; what each
+setting is and where to get it is in `example.env`. Scripts load `.env`
+themselves when direnv isn't in use.
 
-```bash
-scripts/setup-pages-project
-```
-
-It must report `https://teacherwyatt.pages.dev`. pages.dev names are global;
-if Cloudflare hands back a suffixed name (e.g. `teacherwyatt-abc.pages.dev`),
-find/replace `teacherwyatt.pages.dev` in `site/config.toml`,
-`site/static/admin/config.yml`, `site/static/{robots.txt,humans.txt}`,
-and `.github/workflows/deploy.yml`.
-
-## 5. GitHub App (for the CMS login)
+## 4. GitHub App (for the CMS login)
 
 Sveltia CMS signs in through a **GitHub App** with one permission,
 *Contents: read & write*, installed on this repository only. Its user tokens
@@ -74,7 +74,6 @@ The app is private, so it must belong to the account that owns the repo
 
 ```bash
 scripts/setup-github-app
-direnv reload            # load the new values from .env
 ```
 
 It opens GitHub's "Create GitHub App" page with everything filled in
@@ -84,6 +83,7 @@ is taken (`--name` sets it up front). The script saves `GITHUB_CLIENT_ID` and
 `GITHUB_CLIENT_SECRET` in `.env` and opens the install page: choose **Only
 select repositories** → `website`, then **Install**. It reads the URL from
 `site/config.toml` and the repo from `site/static/admin/config.yml`.
+`scripts/up` (step 6) puts the two values on the Pages project.
 
 Add Kristin's GitHub login to `ALLOWED_GITHUB_USERS` once she has one. She
 also needs write access to the repo, since the CMS commits as the signed-in
@@ -94,18 +94,56 @@ signing in works, then retire the OAuth App: github.com → Settings →
 Applications → Authorized OAuth Apps → revoke it, then Developer settings →
 OAuth Apps → delete it.
 
-## 6. Pages environment variables
+## 5. Zero Trust (keeps the site private for now)
+
+`scripts/up` puts `teacherwyatt.pages.dev` (and every preview deployment)
+behind Cloudflare Access, so only the emails in `ACCESS_ALLOWED_EMAILS` can
+view anything — including `/admin`. Visitors get a Cloudflare login page and
+sign in with a one-time code emailed to them. Access needs Zero Trust turned
+on, once, in the dashboard:
+
+1. **Enable Zero Trust**: dashboard sidebar → Zero Trust. Pick a team name
+   (e.g. `teacherwyatt`) and the **Free** plan. Cloudflare may ask for a
+   payment card even on the free plan.
+2. **Login method**: Zero Trust → Settings → Authentication → Login methods.
+   Make sure **One-time PIN** is listed; add it if not.
+
+With `ACCESS_ALLOWED_EMAILS` empty, `scripts/up` leaves Access alone.
+
+## 6. Cloudflare: `scripts/up`
 
 ```bash
-scripts/setup-secrets
+scripts/up              # add --check --diff to preview
 ```
 
-This sets `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `ALLOWED_GITHUB_USERS`
-and a freshly generated `SESSION_SECRET` on the Pages project. These are read
-by `functions/oauth/[[path]].js` (the GitHub login) and
-`functions/admin/_middleware.js` (gates `/admin`). Re-run it whenever you
-change `ALLOWED_GITHUB_USERS`; it also rotates the session secret, which
-signs everyone out.
+Runs `ansible/site.yml` against the Cloudflare API. Idempotent (a second run
+changes nothing); settings that aren't secret are in
+`ansible/group_vars/all.yml`. It makes sure of:
+
+- **Pages project** `teacherwyatt` (direct upload from CI). It must be at
+  `teacherwyatt.pages.dev`: pages.dev names are global, and if Cloudflare
+  hands back a suffixed name (e.g. `teacherwyatt-abc.pages.dev`), `scripts/up`
+  stops. Then find/replace `teacherwyatt.pages.dev` in `site/config.toml`,
+  `site/static/admin/config.yml`, `site/static/{robots.txt,humans.txt}`,
+  `ansible/group_vars/all.yml` and `.github/workflows/deploy.yml`.
+- **Environment variables** on the Pages project (production and preview),
+  read by `functions/oauth/[[path]].js` (the GitHub login) and
+  `functions/admin/_middleware.js` (gates `/admin`): `GITHUB_CLIENT_ID`,
+  `GITHUB_CLIENT_SECRET`, `ALLOWED_GITHUB_USERS` and `SESSION_SECRET`, from
+  `.env`. Plain values are updated when `.env` changes. Secrets can't be read
+  back, so they're set only where missing: `GITHUB_CLIENT_SECRET` is also
+  replaced when `GITHUB_CLIENT_ID` changes, and to rotate `SESSION_SECRET`
+  (signs everyone out), put a new value in `.env` (`openssl rand -hex 32`)
+  and run `scripts/up -e session_secret_update=true`. Pages reads its
+  variables only at deployment, so after a change, redeploy: `scripts/up`
+  prints the command.
+- **Access** on `teacherwyatt.pages.dev` and `*.teacherwyatt.pages.dev`
+  (step 5). It adopts an existing Access application covering them
+  (Cloudflare makes one when Access is turned on in the Pages dashboard), and
+  keeps the policy "Allow site viewers" to exactly `ACCESS_ALLOWED_EMAILS`:
+  re-run it after editing the list, and removed addresses lose access.
+- With a custom domain (below): the domains, their DNS records, and the
+  apex → www redirect.
 
 ## 7. CI secrets and first deploy
 
@@ -116,44 +154,22 @@ git push origin main     # triggers .github/workflows/deploy.yml
 
 `set-gh-secrets` overwrites any existing secrets of the same name, so CI now
 deploys to the new account. If the old personal account has a `teacherwyatt`
-Pages project or `teacherwyatt-oauth` Worker, delete them there.
+Pages project or `teacherwyatt-oauth` Worker, delete them there. To deploy
+without a change: `gh workflow run deploy.yml --ref main --repo
+teacherwyatt/website`.
 
 ## 8. Verify
 
 ```bash
 scripts/check                                          # build + htmltest locally
-curl -sSI https://teacherwyatt.pages.dev/              # 200
-curl -sSI https://teacherwyatt.pages.dev/admin/        # 302 -> /oauth/auth
-# visit /admin and confirm GitHub login works and you can edit a page
+curl -sSI https://teacherwyatt.pages.dev/              # 302 -> *.cloudflareaccess.com while private
+# sign in through Access, visit /admin, and confirm GitHub login works and
+# you can edit a page
 ```
 
-## 9. Keep the site private (for now)
-
-`scripts/setup-cloudflare-access` puts `teacherwyatt.pages.dev` (and every
-preview deployment) behind Cloudflare Access, so only the listed emails can
-view anything — including `/admin`. Visitors get a Cloudflare login page and
-sign in with a one-time code emailed to them.
-
-1. **Enable Zero Trust** (once): dashboard sidebar → Zero Trust. Pick a team
-   name (e.g. `teacherwyatt`) and the **Free** plan. Cloudflare may ask for a
-   payment card even on the free plan.
-2. **Login method**: Zero Trust → Settings → Authentication → Login methods.
-   Make sure **One-time PIN** is listed; add it if not.
-3. **Token**: edit the API token from step 2 and, under
-   **Cloudflare One / Zero Trust**, tick **Edit** on the row named
-   **Access** ("Can read Cloudflare Access applications and policies").
-   Older dashboards call it "Access: Apps and Policies".
-4. Set `ACCESS_ALLOWED_EMAILS` in `.env` (comma-separated), then run:
-
-```bash
-scripts/setup-cloudflare-access
-curl -sSI https://teacherwyatt.pages.dev/   # 302 -> *.cloudflareaccess.com
-```
-
-Re-run it after editing `ACCESS_ALLOWED_EMAILS`; the email list is replaced
-each time, so removed addresses lose access. To make the site public, delete
-the application under Zero Trust → Access → Applications. (Once there's a
-custom domain, keep it instead: it then only locks the raw pages.dev URLs.)
+To make the site public, empty `ACCESS_ALLOWED_EMAILS` and delete the
+application under Zero Trust → Access → Applications. (Once there's a custom
+domain, keep it instead: it then only locks the raw pages.dev URLs.)
 
 ## Deployment (ongoing)
 
@@ -164,13 +180,17 @@ plus `functions/` to Cloudflare Pages.
 
 1. Register the domain (Cloudflare Registrar in this account is simplest) or
    add an existing one to this account.
-2. Pages project → Custom domains → add it (e.g. `www.teacherwyatt.com` and
-   `teacherwyatt.com`).
-3. Replace `https://teacherwyatt.pages.dev` with the new URL in the files
-   listed in step 4, and in the GitHub App's settings (github.com →
+2. In `ansible/group_vars/all.yml` set `zone` (e.g. `teacherwyatt.com`),
+   `canonical_host` (`www.teacherwyatt.com`) and `site_domains` (both).
+3. Widen the API token with the extra scopes listed in `example.env`, make
+   `CLOUDFLARE_DNS_TOKEN` (also there), and run `scripts/up`. It attaches the
+   domains to the Pages project, gives each a proxied CNAME to
+   `teacherwyatt.pages.dev` if it has no DNS record (an existing record that
+   differs is reported, never changed), and adds a Dynamic Redirect rule
+   sending `https://teacherwyatt.com/<path>?<qs>` to the www host as a 301.
+4. Replace `https://teacherwyatt.pages.dev` with the new URL in the files
+   listed in step 6, and in the GitHub App's settings (github.com →
    Settings → Developer settings → GitHub Apps → Edit) update the homepage
    URL and add `https://www.<domain>/oauth/callback` as a callback URL.
-4. Widen the API token with the extra scopes listed in `.env.example`, set
-   `CLOUDFLARE_ZONE_ID`, then run `scripts/setup-apex-redirect` (apex → www).
-   Check the hostnames hard-coded in that script first. The Access lock from
-   step 9 stays on the raw pages.dev hostnames.
+
+The Access lock from step 5 stays on the raw pages.dev hostnames.

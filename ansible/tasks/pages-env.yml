@@ -1,0 +1,67 @@
+# The Pages Functions' environment variables (pages_env_vars), the same in
+# production and preview. Pages reads them only at deployment, so a change
+# needs a redeploy.
+
+- name: Current environment variables
+  ansible.builtin.set_fact:
+    up_pages_env: >-
+      {{ up_pages_project.json.result.deployment_configs
+         if up_pages_project.status == 200
+         else {'production': {}, 'preview': {}} }}
+
+# A new GitHub App comes with a new secret: replace it along with the ID.
+- name: Whether GITHUB_CLIENT_ID changes
+  ansible.builtin.set_fact:
+    up_github_id_changed: >-
+      {{ ['production', 'preview']
+         | map('extract', up_pages_env) | map(attribute='env_vars') | map('default', {}, true)
+         | map(attribute='GITHUB_CLIENT_ID') | map('default', {}) | map(attribute='value') | map('default', '')
+         | reject('equalto', github_client_id) | list | length > 0 }}
+
+# Names and values of the variables to set; only names are printed.
+- name: Variables that are missing or differ
+  when:
+    - item.value | length > 0 or not item.optional | default(false)
+    - >-
+      (item.force | default(false) | bool)
+      or (item.name == 'GITHUB_CLIENT_SECRET' and up_github_id_changed)
+      or up_current | length < 2
+      or up_current | map(attribute='type') | reject('equalto', up_type) | list | length > 0
+      or (up_type == 'plain_text'
+          and up_current | map(attribute='value') | reject('equalto', item.value) | list | length > 0)
+  vars:
+    up_type: "{{ 'secret_text' if item.secret | default(false) else 'plain_text' }}"
+    up_current: >-
+      {{ ['production', 'preview']
+         | map('extract', up_pages_env) | map(attribute='env_vars') | map('default', {}, true)
+         | selectattr(item.name, 'defined') | map(attribute=item.name) | list }}
+  ansible.builtin.set_fact:
+    up_env_patch: "{{ up_env_patch | default({}) | combine({item.name: {'type': up_type, 'value': item.value}}) }}"
+  loop: "{{ pages_env_vars }}"
+  loop_control: { label: "{{ item.name }}" }
+
+- name: Set environment variables on the Pages project (production and preview)
+  when: up_env_patch | default({}) | length > 0
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/pages/projects/{{ pages_project }}"
+    method: PATCH
+    body:
+      deployment_configs:
+        production: { env_vars: "{{ up_env_patch }}" }
+        preview: { env_vars: "{{ up_env_patch }}" }
+  changed_when: true
+  no_log: true
+
+- name: Pages needs a new deployment to use them
+  when: up_env_patch | default({}) | length > 0
+  ansible.builtin.debug:
+    msg: >-
+      Set {{ up_env_patch.keys() | join(', ') }}. Pages uses them only from its next deployment
+      (until then a new SESSION_SECRET makes /admin sign-in loop, and a new GitHub App fails to sign in).
+      Redeploy now: gh workflow run deploy.yml --ref main --repo {{ up_repo }}
+      (or push to main).
+  vars:
+    # origin's owner/name; gh can't see through SSH host aliases on its own.
+    up_repo: >-
+      {{ (lookup('ansible.builtin.pipe', 'git remote get-url origin')
+          | regex_replace('[.]git$', '') | replace(':', '/')).split('/')[-2:] | join('/') }}

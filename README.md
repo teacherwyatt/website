@@ -23,6 +23,7 @@ create `.xx.md` twins.
 ## Development
 
 ```bash
+scripts/setup     # install tools, make .env (link into .git/secrets_/)
 scripts/run       # local dev server (zola serve)
 scripts/build     # build site to site/public/
 scripts/check     # build + htmltest link/anchor validation
@@ -38,7 +39,9 @@ scripts/validate  # alias for check
 ## Deployment
 
 GitHub Actions builds and deploys to Cloudflare Pages on push to `main`,
-including the Pages Functions that handle CMS login. See `SETUP.md`.
+including the Pages Functions that handle CMS login. `scripts/up` (Ansible)
+sets up the Cloudflare side: the Pages project, its environment variables,
+and Access. See `SETUP.md`.
 
 ## License
 

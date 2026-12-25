@@ -1,15 +1,41 @@
 #!/usr/bin/env bash
+# Prepare this machine to work on the site: build tools, wrangler, the Python
+# environment (Ansible, for scripts/up), and .env. Safe to run again.
 set -Eeuo pipefail
-trap 'echo >&2 "${BASH_SOURCE[0]}: line $LINENO: $BASH_COMMAND: exitcode $?"' ERR
+trap 'echo >&2 "❌ [${BASH_SOURCE[0]}:$LINENO]: $BASH_COMMAND: exit $?"' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR/.."
+# shellcheck source=_common.sh
+source "$SCRIPT_DIR/_common.sh"
 
-echo >&2 "Installing build tools ..."
-TOOLS=(actionlint direnv fswatch git git-lfs htmltest jq node pnpm python zola)
-for tool in "${TOOLS[@]}"; do
-    command -v "$tool" &>/dev/null || brew install "$tool"
-done
+main() {
+    local tool secret
+    cd "$ROOT"
 
-echo >&2 "Installing wrangler ..."
-command -v wrangler &>/dev/null || pnpm add -g wrangler
+    echo >&2 "Installing build tools ..."
+    local tools=(actionlint direnv fswatch git git-lfs htmltest jq node pnpm python shellcheck uv zola)
+    for tool in "${tools[@]}"; do
+        command -v "$tool" &>/dev/null || brew install "$tool"
+    done
 
+    echo >&2 "Installing wrangler ..."
+    command -v wrangler &>/dev/null || pnpm add -g wrangler
+
+    echo >&2 "Installing the Python environment (Ansible) ..."
+    uv sync --quiet
+
+    setup_env_file example.env
+
+    # The admin session secret (scripts/up gives it to the Pages project when
+    # it lacks one). Edit the real file, not the symlink.
+    if grep -q '^SESSION_SECRET=$' "$ENV_FILE"; then
+        secret="$(openssl rand -hex 32)"
+        set_env_line "$ENV_FILE" SESSION_SECRET "$secret"
+        echo "Generated SESSION_SECRET."
+    fi
+
+    # GITHUB_CLIENT_*: scripts/setup-github-app fills them in.
+    # CLOUDFLARE_DNS_TOKEN: only needed with a custom domain.
+    report_empty_settings .env '^(CLOUDFLARE_DNS_TOKEN|GITHUB_CLIENT_ID|GITHUB_CLIENT_SECRET)$'
+}
+
+{ main "$@"; exit $?; }

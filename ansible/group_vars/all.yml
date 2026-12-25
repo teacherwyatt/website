@@ -1,0 +1,62 @@
+# teacherwyatt's Cloudflare setup (scripts/up). Secrets come from .env (see
+# example.env); everything here is safe to commit.
+
+cf_api: https://api.cloudflare.com/client/v4
+cf_account: "{{ lookup('ansible.builtin.env', 'CLOUDFLARE_ACCOUNT_ID') }}"
+# Pages, Access and rulesets (the token CI also uses).
+cf_token: "{{ lookup('ansible.builtin.env', 'CLOUDFLARE_API_TOKEN') }}"
+# DNS records only (Zone > DNS > Edit); kept out of CI. Only with a zone.
+cf_dns_token: "{{ lookup('ansible.builtin.env', 'CLOUDFLARE_DNS_TOKEN') }}"
+
+# --- Custom domain (none yet) -------------------------------------------------
+# Set zone (e.g. teacherwyatt.com), canonical_host (Zola's base_url host, e.g.
+# www.teacherwyatt.com) and site_domains to attach the domains to the Pages
+# project and redirect the apex to www. Empty zone: those steps are skipped.
+zone: ""
+canonical_host: ""
+site_domains: []
+# - www.teacherwyatt.com
+# - teacherwyatt.com
+apex_redirect_rule: "teacherwyatt: apex -> www (path-preserving)"
+
+# --- Cloudflare Pages ---------------------------------------------------------
+pages_project: "{{ lookup('ansible.builtin.env', 'CLOUDFLARE_PAGES_PROJECT', default='') | default('teacherwyatt', true) }}"
+pages_production_branch: main
+
+# --- Cloudflare Access on the raw Pages hostnames ----------------------------
+# Only access_allowed_emails may view <project>.pages.dev and its previews,
+# which keeps the whole site private for now. Once there's a custom domain,
+# keep it: it then locks only the raw pages.dev hostnames. The policy named access_policy_name is ours: its email list is
+# replaced on every run, so removed addresses lose access. An existing Access
+# app that covers any of these domains (Pages makes one when Access is turned
+# on in its dashboard) is adopted. Empty ACCESS_ALLOWED_EMAILS: Access is left
+# alone.
+access_app_name: teacherwyatt pages lockdown
+access_policy_name: Allow site viewers
+access_domains:
+  - "{{ pages_project }}.pages.dev"
+  - "*.{{ pages_project }}.pages.dev"
+access_allowed_emails: >-
+  {{ lookup('ansible.builtin.env', 'ACCESS_ALLOWED_EMAILS').split(',')
+     | map('trim') | select | list }}
+
+# --- Pages environment variables ---------------------------------------------
+# Read by functions/oauth/[[path]].js and functions/admin/_middleware.js, in
+# production and preview. Plain values are compared and updated; secrets can't
+# be read back, so they're set only where missing, unless their force flag (below) is
+# true (e.g. -e session_secret_update=true after changing SESSION_SECRET in
+# .env). GITHUB_CLIENT_SECRET is also replaced whenever GITHUB_CLIENT_ID
+# changes. Entries with optional: true and an empty value are skipped.
+session_secret: "{{ lookup('ansible.builtin.env', 'SESSION_SECRET') }}"
+session_secret_update: false
+# scripts/setup-github-app creates the GitHub App and saves these in .env.
+github_client_id: "{{ lookup('ansible.builtin.env', 'GITHUB_CLIENT_ID') }}"
+github_client_secret: "{{ lookup('ansible.builtin.env', 'GITHUB_CLIENT_SECRET') }}"
+github_app_update: false
+allowed_github_users: "{{ lookup('ansible.builtin.env', 'ALLOWED_GITHUB_USERS') }}"
+
+pages_env_vars:
+  - { name: GITHUB_CLIENT_ID, value: "{{ github_client_id }}" }
+  - { name: GITHUB_CLIENT_SECRET, value: "{{ github_client_secret }}", secret: true, force: "{{ github_app_update }}" }
+  - { name: SESSION_SECRET, value: "{{ session_secret }}", secret: true, force: "{{ session_secret_update }}" }
+  - { name: ALLOWED_GITHUB_USERS, value: "{{ allowed_github_users }}" }

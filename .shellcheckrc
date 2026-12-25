@@ -1,0 +1,3 @@
+# Follow sourced files (scripts/_common.sh) relative to each script.
+external-sources=true
+source-path=SCRIPTDIR

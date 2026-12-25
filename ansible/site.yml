@@ -1,0 +1,77 @@
+# The site's Cloudflare setup in one idempotent run: scripts/up (extra
+# arguments go to ansible-playbook, e.g. --check --diff, --tags access).
+#
+# Deploying the site is CI's job (.github/workflows/deploy.yml); this sets up
+# what it deploys into. Manual steps: SETUP.md.
+
+- name: Cloudflare setup
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    ansible.builtin.uri:
+      headers:
+        Authorization: "Bearer {{ cf_token }}"
+      body_format: json
+      timeout: 30
+  tasks:
+    - name: Check configuration
+      vars:
+        up_settings:
+          CLOUDFLARE_ACCOUNT_ID: "{{ cf_account }}"
+          CLOUDFLARE_API_TOKEN: "{{ cf_token }}"
+          SESSION_SECRET: "{{ session_secret }}"
+          GITHUB_CLIENT_ID: "{{ github_client_id }}"
+          GITHUB_CLIENT_SECRET: "{{ github_client_secret }}"
+          ALLOWED_GITHUB_USERS: "{{ allowed_github_users }}"
+          # Only needed with a custom domain.
+          CLOUDFLARE_DNS_TOKEN: "{{ cf_dns_token if zone else 'unused' }}"
+        up_empty: "{{ up_settings | dict2items | rejectattr('value') | map(attribute='key') | list }}"
+      ansible.builtin.assert:
+        that:
+          - up_empty | length == 0
+          - session_secret | length >= 64
+          # GitHub App client IDs start with "Iv"; OAuth Apps' with "Ov". An
+          # OAuth App can only write to a private repo through the "repo"
+          # scope, which covers every private repo the user can reach.
+          - github_client_id is match('Iv')
+        fail_msg: >-
+          {{ ('Empty in .env: ' ~ up_empty | join(', ') ~ '. What each is and where to get it:
+          example.env and SETUP.md'
+          ~ ('; for GITHUB_CLIENT_*: scripts/setup-github-app.' if 'GITHUB_CLIENT_ID' in up_empty else '.')) if up_empty
+          else ('SESSION_SECRET in .env is too short: openssl rand -hex 32' if session_secret | length < 64
+          else 'GITHUB_CLIENT_ID in .env (' ~ github_client_id ~ ") isn't a GitHub App's. Make one with scripts/setup-github-app.") }}
+        quiet: true
+      tags: [always]
+
+    - name: Look up the zone
+      when: zone | length > 0
+      ansible.builtin.uri:
+        url: "{{ cf_api }}/zones?name={{ zone }}"
+      check_mode: false
+      register: up_zones
+      failed_when: up_zones.json.result | default([]) | length != 1
+      tags: [always]
+
+    - name: Remember the zone id
+      when: zone | length > 0
+      ansible.builtin.set_fact:
+        zone_id: "{{ (up_zones.json.result | first).id }}"
+      tags: [always]
+
+    - name: Pages project and custom domains
+      ansible.builtin.import_tasks: tasks/pages.yml
+      tags: [pages, env]
+
+    - name: Pages environment variables
+      ansible.builtin.import_tasks: tasks/pages-env.yml
+      tags: [env]
+
+    - name: Apex redirect
+      when: zone | length > 0
+      ansible.builtin.import_tasks: tasks/apex-redirect.yml
+      tags: [redirect]
+
+    - name: Access on the pages.dev hostnames
+      when: access_allowed_emails | length > 0
+      ansible.builtin.import_tasks: tasks/access.yml
+      tags: [access]

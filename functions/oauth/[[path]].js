@@ -16,7 +16,7 @@
  *   GET  /oauth/auth      - starts the GitHub sign-in
  *   GET  /oauth/callback  - GitHub redirects here
  *
- * Required Pages environment variables (set by scripts/setup-secrets):
+ * Required Pages environment variables (set by scripts/up):
  *   GITHUB_CLIENT_ID     - the GitHub App's (scripts/setup-github-app)
  *   GITHUB_CLIENT_SECRET
  *   SESSION_SECRET       - random 32+ byte hex, used to HMAC session cookies

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Create or update the site's Cloudflare setup (ansible/site.yml): the Pages
+# project and its environment variables, Access on the pages.dev hostnames,
+# and, once there's a custom domain, the domains and the apex -> www redirect.
+# Safe to run any time. Extra arguments go to ansible-playbook (e.g. --check
+# --diff, --tags access, -e session_secret_update=true).
+set -Eeuo pipefail
+trap 'echo >&2 "❌ [${BASH_SOURCE[0]}:$LINENO]: $BASH_COMMAND: exit $?"' ERR
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_common.sh
+source "$SCRIPT_DIR/_common.sh"
+
+main() {
+    playbook "$ROOT/ansible" site.yml "$@"
+}
+
+{ main "$@"; exit $?; }

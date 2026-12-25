@@ -1,0 +1,96 @@
+# The Pages project the deploy workflow uploads to and, with a zone, its custom
+# domains and their DNS records.
+
+- name: Look up the Pages project
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/pages/projects/{{ pages_project }}"
+    status_code: [200, 404]
+  check_mode: false
+  register: up_pages_project
+
+- name: Create the Pages project (deployed by direct upload from CI)
+  when: up_pages_project.status == 404
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/pages/projects"
+    method: POST
+    body:
+      name: "{{ pages_project }}"
+      production_branch: "{{ pages_production_branch }}"
+  changed_when: true
+  register: up_pages_created
+
+# pages.dev names are global: if the name was taken, Cloudflare appends a
+# suffix, and every URL in the repo that assumes <project>.pages.dev breaks.
+- name: The project is at {{ pages_project }}.pages.dev
+  vars:
+    up_subdomain: >-
+      {{ up_pages_project.json.result.subdomain if up_pages_project.status == 200
+         else up_pages_created.json.result.subdomain | default(pages_project ~ '.pages.dev') }}
+  ansible.builtin.assert:
+    that: up_subdomain == pages_project ~ '.pages.dev'
+    fail_msg: >-
+      The Pages project is at {{ up_subdomain }}, not {{ pages_project }}.pages.dev. Replace
+      {{ pages_project }}.pages.dev with it in the files SETUP.md lists, then run scripts/up again.
+    quiet: true
+
+- name: Look up the custom domains
+  when: zone | length > 0
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/pages/projects/{{ pages_project }}/domains"
+    # 404: the project doesn't exist yet (check mode).
+    status_code: [200, 404]
+  check_mode: false
+  register: up_pages_domains
+
+- name: Add missing custom domains
+  when: zone | length > 0
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/accounts/{{ cf_account }}/pages/projects/{{ pages_project }}/domains"
+    method: POST
+    body: { name: "{{ item }}" }
+  loop: "{{ site_domains | difference(up_pages_domains.json.result | default([]) | map(attribute='name')) }}"
+  changed_when: true
+
+- name: Look up the custom domains' DNS records
+  when: zone | length > 0
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/zones/{{ zone_id }}/dns_records?name={{ item }}"
+    headers:
+      Authorization: "Bearer {{ cf_dns_token }}"
+  check_mode: false
+  loop: "{{ site_domains }}"
+  register: up_site_dns
+
+- name: Create missing DNS records (proxied CNAME to the Pages project)
+  when:
+    - zone | length > 0
+    - item.json.result | length == 0
+  ansible.builtin.uri:
+    url: "{{ cf_api }}/zones/{{ zone_id }}/dns_records"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ cf_dns_token }}"
+    body:
+      type: CNAME
+      name: "{{ item.item }}"
+      content: "{{ pages_project }}.pages.dev"
+      proxied: true
+      ttl: 1
+      comment: Cloudflare Pages custom domain (scripts/up)
+  loop: "{{ up_site_dns.results | default([]) }}"
+  loop_control: { label: "{{ item.item }}" }
+  changed_when: true
+
+- name: Report DNS records that don't point at the Pages project (left alone)
+  when: >-
+    zone | length > 0 and item.json.result | length > 0 and not (
+      item.json.result | length == 1
+      and item.json.result[0].type == 'CNAME'
+      and item.json.result[0].content == pages_project ~ '.pages.dev'
+      and item.json.result[0].proxied)
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.item }}: expected one proxied CNAME to {{ pages_project }}.pages.dev, found
+      {{ item.json.result | map(attribute='type') | zip(item.json.result | map(attribute='content')) | map('join', ' ') | join(', ') }}
+  loop: "{{ up_site_dns.results | default([]) }}"
+  loop_control: { label: "{{ item.item }}" }

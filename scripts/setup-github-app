@@ -4,7 +4,7 @@
 # dependencies = []
 # ///
 """Create the GitHub App that Sveltia CMS signs in with, and save its client
-ID and secret in .env (scripts/setup-secrets then gives them to Pages).
+ID and secret in .env (scripts/up then gives them to Pages).
 
     scripts/setup-github-app [--name NAME] [--force]
 
@@ -23,7 +23,7 @@ you click Create (renaming the app if GitHub says the name is taken). GitHub
 sends the browser back to this script, which fetches the credentials. Then
 the install page opens: choose "Only select repositories" -> the repository.
 
-Next: direnv reload && scripts/setup-secrets, push to deploy, then delete the
+Next: scripts/up (puts them on the Pages project), redeploy, then delete the
 old OAuth App (SETUP.md).
 """
 
@@ -87,8 +87,8 @@ def github_get(path: str) -> dict:
 def env_path() -> Path:
     link = ROOT / ".env"
     if not link.exists():
-        die(".env not found. Make it with: cp .env.example .env")
-    # If .env is a link, edit the file it points to.
+        die(".env not found. Make it with: scripts/setup")
+    # Edit the real file in .git/secrets_/, not the link.
     return link.resolve()
 
 
@@ -256,8 +256,8 @@ def main() -> None:
     print(f"\nNow install it: choose \"Only select repositories\" -> {repo_name}, then Install.")
     print(f"If no browser opens: {install}")
     webbrowser.open(install)
-    print("\nThen:\n\ndirenv reload && scripts/setup-secrets\n")
-    print("push to deploy, and delete the old OAuth App (SETUP.md, \"GitHub App\").")
+    print("\nThen:\n\nscripts/up\n")
+    print("redeploy as it says, and delete the old OAuth App (SETUP.md, \"GitHub App\").")
 
 
 if __name__ == "__main__":

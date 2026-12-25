@@ -1,0 +1,11 @@
+[project]
+name = "teacherwyatt"
+version = "0.1.0"
+description = "Ansible for teacherwyatt's Cloudflare setup (scripts/up)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "ansible-core>=2.18,<2.21",
+]
+
+[tool.uv]
+package = false

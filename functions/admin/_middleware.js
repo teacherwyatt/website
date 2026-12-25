@@ -4,7 +4,7 @@
 // after GitHub sign-in + allowlist check. This middleware verifies the cookie
 // on every /admin/* request and bounces unauthenticated users into the flow.
 //
-// Required Pages environment variable (set by scripts/setup-secrets):
+// Required Pages environment variable (set by scripts/up):
 //   SESSION_SECRET - shared with functions/oauth/[[path]].js
 
 const COOKIE_NAME = "admin_session";
